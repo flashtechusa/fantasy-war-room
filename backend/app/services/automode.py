@@ -149,7 +149,7 @@ class IrPlan:
 
     @property
     def needs_attention(self) -> bool:
-        return bool(self.blocked)
+        return bool(self.blocked or self.from_ir)
 
 
 def plan_ir(
@@ -183,7 +183,12 @@ def plan_ir(
             plan.blocked.append((pid, names.get(pid, str(pid))))
 
     # Whatever IR room is left can hold hurt players currently taking up a spot.
-    plan.ir_free = max(ir_slots - len(plan.stay_in_ir) - len(plan.blocked), 0)
+    # Everyone already on IR is counted against the slots, healed-looking or not:
+    # we never move a man off IR on our own (see lineup_and_ir_moves), so his slot
+    # is not room we can stash somebody else into.
+    plan.ir_free = max(
+        ir_slots - len(plan.stay_in_ir) - len(plan.blocked) - len(plan.from_ir), 0
+    )
     if plan.ir_free:
         candidates = [
             pid for pid, slot in current_slots.items()
@@ -279,6 +284,21 @@ def ir_blocked_message(plan: IrPlan) -> str:
     if plan.drop_candidate:
         msg += f" Cheapest drop: {plan.drop_candidate[1]} (confirm it yourself)."
     return msg
+
+
+def ir_return_message(plan: IrPlan) -> str:
+    """Players we read as healed but deliberately left on IR.
+
+    Said rather than done. Moving a man off IR costs an active roster spot and
+    undoes a placement ESPN already accepted, so it waits for the user -- the
+    Week tab has a button for it.
+    """
+    who = ", ".join(name for _, name in plan.from_ir)
+    return (
+        f"On IR and possibly no longer qualifying: {who}. Left alone -- ESPN "
+        f"accepted the placement and taking him off costs a roster spot. Move "
+        f"him from the Week tab if ESPN starts refusing other moves."
+    )
 
 
 def weekly_roster(session, league, engine, week: int, my_ids: set[int]):
@@ -398,10 +418,27 @@ def lineup_and_ir_moves(roster, shape, current_slots: dict[int, str], plan: IrPl
     from ..espn import lineup_write
 
     names = {p.espn_player_id: p.name for p in roster}
-    # Phase one: nobody bound for IR is available to start, and the ones already
-    # there stay put -- including a healed player we are not allowed to move.
+    # Phase one: nobody bound for IR is available to start, and EVERYONE already
+    # on IR stays exactly where he is.
+    #
+    # Reported from real use: a user kept putting RJ Harvey on IR in the ESPN
+    # app, and the next cycle kept putting him back on the bench. We read his
+    # injury tag, decided he no longer qualified, saw a free bench spot and
+    # "corrected" it -- every hour, silently, undoing a deliberate choice.
+    #
+    # That was never ours to decide. ESPN validates an IR placement when it
+    # happens: if the player is sitting in an IR slot, ESPN's own rules say he
+    # belongs there, and a tag we parsed into a guess does not outrank that.
+    # Taking him off also costs an active roster spot, which is the entire point
+    # of the slot -- a destructive move made on a guess, against the user's
+    # stated intent.
+    #
+    # So nothing comes off IR automatically, ever. When a healed player really
+    # must move, ESPN says so by refusing other transactions, and that is
+    # surfaced as an alert with a one-tap "Move to bench" on the Week tab.
     targets = {pid: "IR" for pid in plan.stay_in_ir}
     targets.update({pid: "IR" for pid, _ in plan.blocked})
+    targets.update({pid: "IR" for pid, _ in plan.from_ir})
     targets.update({pid: "BE" for pid, _ in plan.to_ir})
     lineup = lineup_moves(roster, shape, current_slots, ir_targets=targets)
 

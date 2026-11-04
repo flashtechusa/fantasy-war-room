@@ -110,6 +110,9 @@ def _apply_lineup(session, league, settings, user, mine) -> dict:
         # this is worth saying out loud rather than leaving the user to wonder why
         # their waivers stopped working.
         _log(session, user, "lineup", "needs_attention", automode.ir_blocked_message(ir))
+    if ir.from_ir:
+        # Said, not done: see lineup_and_ir_moves. Nothing comes off IR on its own.
+        _log(session, user, "lineup", "needs_attention", automode.ir_return_message(ir))
 
     def send(batch):
         return lineup_write.set_lineup(

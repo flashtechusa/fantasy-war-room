@@ -172,9 +172,12 @@ class TestInjuredReserve:
     tag clears, ESPN blocks *every* other roster move until he is off IR.
 
     The rules these tests pin down:
-    - a still-hurt player on IR is never pulled back off it;
+    - NOBODY is ever moved off IR automatically -- still hurt, healed, or
+      anything in between (reported from real use: a user kept putting RJ Harvey
+      on IR in the ESPN app and the next Auto Mode cycle kept putting him back on
+      the bench, every hour);
     - a hurt player taking an active spot is stashed;
-    - a healed player with bench room comes back;
+    - a player we read as healed is reported, not moved;
     - a healed player with NO bench room is reported, not dropped (option b);
     - the stash is a second ESPN transaction, so a league that refuses it still
       gets its lineup set.
@@ -233,16 +236,80 @@ class TestInjuredReserve:
         assert [m.espn_player_id for m in moves] == []
         assert stash == []
 
-    def test_a_healed_player_comes_back_when_there_is_room(self):
+    def test_a_healed_player_is_reported_never_moved_off_ir(self):
+        """The RJ Harvey bug: Auto Mode undoing a deliberate IR placement.
+
+        He is on IR in ESPN, our injury feed no longer calls him Out, and there is
+        bench room -- the exact shape that used to produce an IR -> BE write every
+        single cycle. ESPN validated the placement when the user made it; a tag we
+        parsed into a guess does not outrank that, and taking him off costs an
+        active roster spot. So he is named, and left alone.
+        """
         roster = self._roster(
             (1, "Starter TE", "TE", 10.0, None),
             (2, "Healed Guy", "TE", 6.0, None),
         )
+        current = {1: "TE", 2: "IR"}
         plan = automode.ir_plan_for(
-            roster, {1: "TE", 2: "IR"}, self._League(ir_slots=2, bench_slots=2)
+            roster, current, self._League(ir_slots=2, bench_slots=2)
         )
         assert [name for _, name in plan.from_ir] == ["Healed Guy"]
         assert plan.blocked == []
+
+        # Nothing is written -- not to the bench, not anywhere.
+        moves, stash = automode.lineup_and_ir_moves(roster, _shape(), current, plan)
+        assert [(m.espn_player_id, m.to_slot) for m in moves] == []
+        assert stash == []
+
+        # It is said instead, and loudly enough to reach the Auto tab.
+        assert plan.needs_attention is True
+        assert "Healed Guy" in automode.ir_return_message(plan)
+
+    def test_a_healed_player_still_holds_his_ir_slot(self):
+        """He is not moving, so his slot is not free room for a stash.
+
+        Planning a stash into a slot that is still occupied just gets the whole
+        write refused by ESPN.
+        """
+        roster = self._roster(
+            (1, "Starter TE", "TE", 10.0, None),
+            (2, "Healed Guy", "TE", 6.0, None),
+            (3, "Hurt Guy", "TE", 0.0, "OUT"),
+        )
+        current = {1: "TE", 2: "IR", 3: "BE"}
+        plan = automode.ir_plan_for(
+            roster, current, self._League(ir_slots=1, bench_slots=2)
+        )
+        assert [name for _, name in plan.from_ir] == ["Healed Guy"]
+        assert plan.to_ir == [], "the only IR slot is still taken"
+        assert plan.ir_free == 0
+
+        _, stash = automode.lineup_and_ir_moves(roster, _shape(), current, plan)
+        assert stash == []
+
+    def test_an_ir_placement_survives_a_repeated_cycle(self):
+        """Run the same plan twice: the second pass must be a no-op, not a flip.
+
+        Auto Mode runs hourly. A bug that only shows up on repetition is exactly
+        what the user saw, so the test repeats too.
+        """
+        roster = self._roster(
+            (1, "Starter TE", "TE", 10.0, None),
+            (2, "Healed Guy", "TE", 6.0, None),
+        )
+        current = {1: "TE", 2: "IR"}
+        for _ in range(3):
+            plan = automode.ir_plan_for(
+                roster, current, self._League(ir_slots=2, bench_slots=2)
+            )
+            moves, stash = automode.lineup_and_ir_moves(
+                roster, _shape(), current, plan
+            )
+            assert moves == [] and stash == []
+            # Whatever we would have written, apply it and go round again.
+            for move in list(moves) + list(stash):
+                current[move.espn_player_id] = move.to_slot
+            assert current[2] == "IR", "he must still be on IR next cycle"
 
     def test_a_healed_player_with_a_full_bench_is_reported_not_dropped(self):
         # bench_slots=0 and the one active slot already taken: no room for him.

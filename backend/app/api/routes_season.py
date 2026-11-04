@@ -1348,6 +1348,9 @@ def lineup_apply(
     if ir.blocked:
         _auto_run(session, user=user, tier="lineup", statusname="needs_attention",
                   summary=automode.ir_blocked_message(ir))
+    if ir.from_ir:
+        _auto_run(session, user=user, tier="lineup", statusname="needs_attention",
+                  summary=automode.ir_return_message(ir))
     _auto_run(
         session, user=user, tier="lineup",
         statusname="applied" if result.ok else "rejected",

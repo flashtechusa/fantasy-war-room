@@ -514,14 +514,20 @@ export default function Week() {
         <Card title={`Injured reserve (${data.ir.used}/${data.ir.slots})`}>
           {data.ir.must_return.length > 0 && (
             <div style={{ marginBottom: 8 }}>
-              <Banner kind="error">
+              {/* A warning, not an order. ESPN validated the placement when it
+                  happened, and our read of an injury tag does not outrank that --
+                  so nothing moves anybody off IR but you. */}
+              <Banner kind="warn">
                 <strong>
-                  {data.ir.must_return.map((p) => p.name).join(', ')} no longer
-                  {data.ir.must_return.length === 1 ? ' qualifies' : ' qualify'} for IR.
+                  {data.ir.must_return.map((p) => p.name).join(', ')}
+                  {data.ir.must_return.length === 1 ? " isn't" : " aren't"} tagged
+                  Out any more.
                 </strong>
                 <div className="tiny" style={{ marginTop: 4 }}>
-                  ESPN blocks all of your other roster moves — waivers included —
-                  until they're off IR.
+                  Left on IR, because ESPN accepted the placement and taking someone
+                  off costs an active roster spot. If ESPN starts refusing your other
+                  moves — a waiver claim or an add — that's the reason, and the button
+                  below moves them to your bench.
                 </div>
               </Banner>
             </div>
