@@ -253,3 +253,85 @@ class TestRosterScore:
             roster, shape, {"RB": 100.0, "QB": 240.0}, {"RB": 180.0, "QB": 300.0}
         )
         assert [s.position for s in strengths] == ["RB"]
+
+
+class TestARuledOutPlayerNeverTakesASlot:
+    """Reported from real use: Auto Mode kept starting a back who was Out.
+
+    The projection path mostly handles this already -- an OUT player is scored at
+    zero for the week, so anyone healthy outranks him. What it does not handle is
+    a tie AT zero, which is commoner than it sounds: a bye-heavy week, a Tuesday
+    before ESPN publishes, a bench of backups all projected nothing. Ties fall
+    back to list order, which is season rank -- so the slot goes to the biggest
+    name on the roster, who is precisely the injured starter.
+
+    `prefer_available` makes it a rule instead: a tag saying a man is not playing
+    is a fact, and no projection outvotes a fact.
+    """
+
+    @staticmethod
+    def _out(name, position, points):
+        p = player(name, position, points)
+        p.injury_status = "OUT"
+        return p
+
+    # Two RB slots and a FLEX, so four backs compete for three places and
+    # somebody has to sit. (With three backs for three slots nobody is choosing
+    # anything, and the rule has nothing to bite on.)
+
+    def test_a_tie_at_zero_goes_to_the_player_who_can_play(self, shape):
+        # The hurt star is listed first, exactly as season rank would order him.
+        roster = [
+            self._out("Hurt Star", "RB", 0.0),
+            player("Healthy Backup", "RB", 0.0),
+            player("Other Back", "RB", 9.0),
+            player("Third Back", "RB", 6.0),
+        ]
+        lineup = build_optimal_lineup(roster, shape, prefer_available=True)
+        starters = {s.player.name for s in lineup.starters if s.player}
+        assert "Healthy Backup" in starters
+        assert "Hurt Star" not in starters
+        assert [p.name for p in lineup.bench] == ["Hurt Star"]
+
+    def test_a_ruled_out_player_cannot_outrank_anyone_available(self, shape):
+        # Even carrying a bigger number -- which happens whenever the pool is
+        # stale enough that the OUT tag arrived before the projection was rescored.
+        roster = [
+            self._out("Hurt Star", "RB", 22.0),
+            player("Healthy Backup", "RB", 4.0),
+            player("Other Back", "RB", 9.0),
+            player("Third Back", "RB", 6.0),
+        ]
+        lineup = build_optimal_lineup(roster, shape, prefer_available=True)
+        starters = {s.player.name for s in lineup.starters if s.player}
+        assert starters.issuperset({"Healthy Backup", "Other Back", "Third Back"})
+        assert "Hurt Star" not in starters
+
+    def test_he_still_fills_a_slot_nobody_else_can(self, shape):
+        """Benching him would leave the slot empty, which scores the same zero.
+
+        The rule is "never take a slot off someone who can play", not "never
+        start an injured player" -- a kicker you cannot replace is still your
+        kicker.
+        """
+        roster = [self._out("Only Kicker", "K", 0.0)]
+        # Nobody else is eligible, so the second pass puts him back.
+        lineup = build_optimal_lineup(roster, shape, prefer_available=True)
+        kicker = next(s for s in lineup.starters if s.slot == "K")
+        assert kicker.player is not None and kicker.player.name == "Only Kicker"
+        assert "K" not in lineup.empty_slots
+
+    def test_season_long_valuations_are_untouched(self, shape):
+        """Default off. A player who is Out in week 10 is still a tradeable asset.
+
+        Trade and draft maths run through this same optimiser on SEASON points;
+        dropping an injured man out of those lineups would quietly value him at
+        nothing.
+        """
+        roster = [
+            self._out("Hurt Star", "RB", 22.0),
+            player("Healthy Backup", "RB", 4.0),
+        ]
+        lineup = build_optimal_lineup(roster, shape)
+        starters = {s.player.name for s in lineup.starters if s.player}
+        assert "Hurt Star" in starters

@@ -51,24 +51,61 @@ class OptimalLineup:
         return round(self.total_points / 17.0, 2)
 
 
-def build_optimal_lineup(players: list[RosterPlayer], shape: LeagueShape) -> OptimalLineup:
+#: Tags that mean the player will not take the field this week. A projection is a
+#: guess about how many points someone scores; these are a statement that he is
+#: not playing, and the two must not be weighed against each other.
+CANNOT_PLAY_STATUSES = {"OUT", "INJURY_RESERVE", "SUSPENSION"}
+
+
+def cannot_play(player: RosterPlayer) -> bool:
+    """True when this player is ruled out, by tag."""
+    return (getattr(player, "injury_status", "") or "").upper() in CANNOT_PLAY_STATUSES
+
+
+def build_optimal_lineup(
+    players: list[RosterPlayer],
+    shape: LeagueShape,
+    *,
+    prefer_available: bool = False,
+) -> OptimalLineup:
     """Fill the starting lineup to maximise projected points.
 
     Slots are filled most-restrictive-first (dedicated positions, then FLEX,
     then superflex).  Because slot eligibility is nested that way, greedy is
     optimal here -- no search needed.
+
+    `prefer_available` is for the week paths, where a tag saying a man is OUT
+    outranks any projection: nobody ruled out takes a slot a player who can
+    actually suit up could fill, however the two numbers compare. Projections
+    alone nearly do this, since an OUT player is scored at zero -- but a tie at
+    zero (every candidate hurt, byes, a week before projections publish) is
+    broken by season rank, which hands the slot to the biggest name on the
+    sidelines. Season-long valuations leave it off: a player who is OUT in
+    week 10 is still part of the roster being traded or drafted.
     """
     remaining = sorted(players, key=lambda p: p.projected_points, reverse=True)
     used: set[int] = set()
     lineup = OptimalLineup()
+    benched_by_tag = (
+        {id(p) for p in remaining if cannot_play(p)} if prefer_available else set()
+    )
 
     def take(eligible: tuple[str, ...] | list[str]) -> RosterPlayer | None:
-        for player in remaining:
-            if id(player) in used:
+        # Two passes: everyone who can play, then -- only if the slot would
+        # otherwise stand empty -- the ones who cannot. An empty slot scores the
+        # same zero as a player who is out, so this never costs points; it just
+        # refuses to call sitting him "optimal" while somebody else can play.
+        for skip_benched in (True, False):
+            if skip_benched and not benched_by_tag:
                 continue
-            if player.position in eligible:
-                used.add(id(player))
-                return player
+            for player in remaining:
+                if id(player) in used:
+                    continue
+                if skip_benched and id(player) in benched_by_tag:
+                    continue
+                if player.position in eligible:
+                    used.add(id(player))
+                    return player
         return None
 
     for position in sorted(shape.dedicated):

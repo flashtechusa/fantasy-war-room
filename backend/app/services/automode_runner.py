@@ -35,7 +35,13 @@ from ..config import get_settings
 from ..models import AutoModeRun, User
 from . import automode, season as season_service
 from .board import build_engine
-from .importer import get_active_league, refresh_rosters
+from .importer import (
+    get_active_league,
+    pool_is_current,
+    pool_is_stale,
+    refresh_player_pool,
+    refresh_rosters,
+)
 from .runtime_config import effective_settings, settings_for_user, user_config
 
 log = logging.getLogger(__name__)
@@ -45,6 +51,16 @@ log = logging.getLogger(__name__)
 #: spending is explicitly enabled.
 AUTO_LINEUP_EXECUTE = True
 AUTO_WAIVER_EXECUTE = False
+
+#: Said when the player pool could not be brought up to date. Deliberately
+#: explicit that nothing was written: silence here used to mean "your lineup was
+#: just set from whatever we last knew", which is how an Out player gets started.
+STALE_POOL_MESSAGE = (
+    "Your lineup was left alone this cycle. ESPN's player data could not be "
+    "refreshed, so the injury tags and week-{week} projections here may be out "
+    "of date -- and a lineup set from stale data would undo anything you have "
+    "fixed on ESPN since. Set it from the Week tab, or wait for the next cycle."
+)
 
 
 def _log(session, user, tier: str, statusname: str, summary: str) -> None:
@@ -86,6 +102,33 @@ def _apply_lineup(session, league, settings, user, mine) -> dict:
     """Set this user's optimal lineup on ESPN. The same write the Auto tab makes."""
     from ..espn import lineup_write
 
+    week = _week(settings)
+
+    # Reported from real use: the user benched Kenneth Walker III on ESPN the
+    # night he was ruled out, and the next cycle started him again. The cycle
+    # refreshed ROSTERS before writing -- which carry slots, not injury tags --
+    # and then optimised against a player pool that could be days old. It had
+    # him fit, ranked him over the healthy back the user had promoted, and put
+    # him back in. Every hour, undoing a correction the user had got right.
+    #
+    # So the data a lineup is decided from is refreshed here, not just the slots
+    # it is diffed against.
+    if not pool_is_current(session, league, week):
+        refresh_player_pool(session, settings, week=week)
+
+    # And if that did not work, we do not guess. A lineup written from a stale
+    # pool is not a neutral no-op: it actively reverts whatever the user fixed
+    # on ESPN in the meantime, because our stale copy still disagrees with them.
+    # Leaving the lineup alone and saying so is the honest failure.
+    #
+    # Age is the bar, not this week's projections: ESPN is not always quick to
+    # publish them, and standing down for three days would be its own outage.
+    # Missing week numbers degrade to season averages and are labelled; an old
+    # injury tag just quietly lies.
+    if pool_is_stale(session, league):
+        _log(session, user, "lineup", "needs_attention", STALE_POOL_MESSAGE.format(week=week))
+        return {"tier": "lineup", "status": "skipped", "detail": "stale player data"}
+
     engine = build_engine(
         session, league, active_source=settings.projection_mode or "espn",
         allow_fantasypros=bool(settings.fantasypros_api_key),
@@ -95,7 +138,6 @@ def _apply_lineup(session, league, settings, user, mine) -> dict:
         _log(session, user, "lineup", "skipped", "No roster found for your team.")
         return {"tier": "lineup", "status": "skipped", "detail": "no roster"}
 
-    week = _week(settings)
     # Scored for THIS week, so an OUT or bye player is actually benched.
     roster = automode.weekly_roster(session, league, engine, week, my_ids)
     current = automode.current_slots_by_id(mine)

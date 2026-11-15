@@ -384,7 +384,10 @@ def lineup_moves(roster, shape, current_slots, ir_targets: dict[int, str] | None
     # optimisation rather than letting a healed-but-stuck player be picked for a
     # slot he is not free to occupy.
     active = [p for p in roster if p.espn_player_id not in ir_targets]
-    optimal = build_optimal_lineup(active, shape)
+    # prefer_available: a player tagged OUT never takes a starting slot off a
+    # player who can suit up. Zeroed projections usually settle this on their
+    # own; this makes it a rule rather than an arithmetic accident.
+    optimal = build_optimal_lineup(active, shape, prefer_available=True)
     names = {p.espn_player_id: p.name for p in roster}
     optimal_slot_by_id = {
         s.player.espn_player_id: s.slot for s in optimal.starters if s.player

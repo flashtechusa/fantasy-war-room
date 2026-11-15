@@ -121,6 +121,67 @@ def has_weekly_projections(session: Session, league: League, week: int) -> bool:
     return row is not None
 
 
+#: How old the player pool may be before a lineup should not be set from it.
+#: Injury tags live here: a pool older than this can still say a man is fit who
+#: was ruled out hours ago, and a lineup written from that is worse than none.
+POOL_STALE_AFTER = 90 * 60
+
+
+def pool_is_stale(session: Session, league: League) -> bool:
+    """Whether the pool is too old to decide a lineup from.
+
+    Age only, deliberately. A pool with no projections for this week is worth
+    refreshing, but it is not dangerous: the week numbers fall back to season
+    averages and say so. An OLD pool is dangerous, because injury tags do not
+    announce that they are out of date -- they just keep saying a man is fit.
+    ESPN does not always have next week's projections up the moment the last
+    game ends, and Auto Mode must not stand down for three days waiting.
+    """
+    age = data_age_seconds(session, league)
+    return age is None or age >= POOL_STALE_AFTER
+
+
+def pool_is_current(session: Session, league: League, week: int) -> bool:
+    """Whether the player pool is fresh enough, and holds THIS week's numbers.
+
+    Two ways to be out of date, and both matter to a lineup. Age: injury tags
+    are only as current as the last import. Week: a pool imported last Tuesday
+    is young but carries nothing for the new scoring period, so every weekly
+    projection silently becomes a season average.
+    """
+    age = data_age_seconds(session, league)
+    if age is None or age >= POOL_STALE_AFTER:
+        return False
+    return has_weekly_projections(session, league, int(week))
+
+
+def refresh_player_pool(
+    session: Session, settings: Settings, *, week: int | None = None
+) -> bool:
+    """Re-import the player pool -- injury tags, this week's projections, results.
+
+    `refresh_rosters` deliberately does NOT do this: it re-pulls teams only, so
+    it is cheap enough to run on a page load. But teams carry slots, not injury
+    tags, so anything that *decides* a lineup rather than displaying one needs
+    this instead. Fails soft: a stale pool is still a pool, and the caller is
+    expected to check `pool_is_current` and decide for itself.
+    """
+    from .board import clear_cache
+
+    try:
+        league = get_active_league(session, settings)
+        if league is None:
+            return False
+        import_players(session, league, build_provider(settings), settings, week=week)
+        session.commit()
+        clear_cache()
+        return True
+    except Exception:      # noqa: BLE001 - freshness is best-effort; callers check
+        session.rollback()
+        log.warning("Player-pool refresh failed; the stored pool may be stale.")
+        return False
+
+
 def roster_age_seconds(league: League) -> float | None:
     """How long since we last pulled team rosters (and league settings) from ESPN.
 

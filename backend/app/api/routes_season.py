@@ -24,6 +24,7 @@ from ..espn import lineup_write, trade_write, waiver_write
 from ..espn.client import EspnConnectionError, EspnNotConfigured
 from ..espn.redaction import redact
 from ..models import AutoModeRun, League, Player, TradeSendLog, WaiverClaimLog, utcnow
+from ..services import importer as importer_module
 from ..services import season as season_service
 from ..services.board import league_shape
 from ..services.importer import import_free_agents
@@ -83,8 +84,10 @@ def _resolve_week(week: int | None, settings: Settings) -> int:
 
 #: Don't attempt a background refresh more than this often, per league.
 _POOL_REFRESH_MIN_INTERVAL = 30 * 60
-#: Consider the pool stale (worth refreshing) once it is older than this.
-_POOL_STALE_AFTER = 90 * 60
+#: Consider the pool stale (worth refreshing) once it is older than this. One
+#: definition, shared with the autonomous cycle -- which refuses to set a lineup
+#: from a pool this screen would already be refreshing behind your back.
+_POOL_STALE_AFTER = importer_module.POOL_STALE_AFTER
 _last_pool_refresh: dict[int, float] = {}
 
 
@@ -1228,11 +1231,21 @@ def sync_from_espn(
 
     The screens refresh themselves when our copy is old enough to be wrong, but a
     move you just made in the ESPN app should not need a wait -- this is that
-    button. Cheap: teams and settings, not the whole player pool.
+    button. Teams and settings always; the player pool only when it is actually
+    out of date.
+
+    That second part was missing, and it made the button quietly dishonest. Slots
+    live on teams, but injury tags live on the player pool -- so "Sync now" could
+    report success while still believing a man ruled out that morning was fit to
+    start. Bounded on purpose: pressing it repeatedly re-pulls the pool at most
+    once per staleness window, so the button stays quick.
     """
     from ..services import importer
 
     ok = importer.maybe_refresh_rosters(session, league, settings, force=True)
+    week = _resolve_week(None, settings)
+    if not importer.pool_is_current(session, league, week):
+        importer.refresh_player_pool(session, settings, week=week)
     league = importer.get_active_league(session, settings) or league
     return {
         "ok": ok,

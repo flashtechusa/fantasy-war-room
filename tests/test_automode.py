@@ -492,3 +492,68 @@ class TestNoPointlessMoves:
         moves = automode.lineup_moves(roster, shape, {1: "TE", 2: "WR"})
         by_id = {m.espn_player_id: m.to_slot for m in moves}
         assert by_id[1] == "WR" and by_id[2] == "TE"
+
+
+class TestTheCycleNeverStartsARuledOutPlayer:
+    """The Kenneth Walker III report, at the level the user actually saw it.
+
+    He was tagged Out. The user benched him on ESPN the night before and
+    promoted a healthy back. The next cycle moved him straight back into the
+    starting slot -- so the writes themselves are what this pins, not the plan
+    behind them.
+    """
+
+    @staticmethod
+    def _roster(*specs):
+        from app.engine.weekly import WeeklyPlayer
+
+        return [
+            WeeklyPlayer(
+                espn_player_id=pid, name=name, position=pos,
+                week_points=pts, season_points=season, injury_status=inj, week=1,
+            ).as_roster_player(use_week=True)
+            for pid, name, pos, pts, season, inj in specs
+        ]
+
+    @staticmethod
+    def _two_rb_shape():
+        from app.engine.league_shape import LeagueShape
+
+        return LeagueShape(team_count=10, dedicated={"RB": 1}, bench_slots=3)
+
+    def test_an_out_back_is_not_promoted_over_a_healthy_one(self):
+        # The shape the bug needed: the hurt man outranks everyone on the season,
+        # and the week numbers have both at zero -- which is what a pool that has
+        # not been rescored for the week looks like.
+        roster = self._roster(
+            (1, "Hurt Star", "RB", 0.0, 240.0, "OUT"),
+            (2, "Healthy Backup", "RB", 0.0, 90.0, None),
+        )
+        current = {1: "BE", 2: "RB"}      # what the user set on ESPN last night
+        moves = automode.lineup_moves(roster, self._two_rb_shape(), current)
+        assert moves == [], "the user's own correction must be left standing"
+
+    def test_an_out_starter_is_benched_for_a_healthy_back(self):
+        roster = self._roster(
+            (1, "Hurt Star", "RB", 0.0, 240.0, "OUT"),
+            (2, "Healthy Backup", "RB", 0.0, 90.0, None),
+        )
+        current = {1: "RB", 2: "BE"}
+        moves = automode.lineup_moves(roster, self._two_rb_shape(), current)
+        by_id = {m.espn_player_id: m.to_slot for m in moves}
+        assert by_id == {1: "BE", 2: "RB"}
+
+    def test_the_same_cycle_run_again_changes_nothing(self):
+        """Hourly means a bug that flips a slot flips it back, forever."""
+        roster = self._roster(
+            (1, "Hurt Star", "RB", 0.0, 240.0, "OUT"),
+            (2, "Healthy Backup", "RB", 0.0, 90.0, None),
+        )
+        current = {1: "RB", 2: "BE"}
+        shape = self._two_rb_shape()
+        for cycle in range(3):
+            moves = automode.lineup_moves(roster, shape, current)
+            for move in moves:
+                current[move.espn_player_id] = move.to_slot
+            assert current[2] == "RB", f"cycle {cycle} benched the man who can play"
+            assert current[1] == "BE"

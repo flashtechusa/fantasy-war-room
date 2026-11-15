@@ -129,7 +129,9 @@ def optimise_lineup(
         result.unfilled_slots = _all_slots(shape)
         return result
 
-    optimal = build_optimal_lineup([p.as_roster_player() for p in roster], shape)
+    optimal = build_optimal_lineup(
+        [p.as_roster_player() for p in roster], shape, prefer_available=True
+    )
     by_id = {p.espn_player_id: p for p in roster}
     started_ids = {
         a.player.espn_player_id for a in optimal.starters if a.player is not None

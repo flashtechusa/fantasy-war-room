@@ -53,6 +53,10 @@ def _patch_cycle(monkeypatch, *, ok=True, status_code=200):
 
     monkeypatch.setattr(lineup_write, "set_lineup", fake_set)
     monkeypatch.setattr(automode_runner, "refresh_rosters", lambda *a, **k: True)
+    # The cycle re-imports the player pool before deciding anything (injury tags
+    # go stale and do not say so). Nothing in a test may reach ESPN, so this is
+    # the local stand-in; the tests that care about freshness patch it again.
+    monkeypatch.setattr(automode_runner, "refresh_player_pool", lambda *a, **k: True)
     monkeypatch.setattr(automode_runner, "_week", lambda *a, **k: 1)
     return captured
 
@@ -212,3 +216,107 @@ def test_cli_says_nothing_to_do_when_switch_off(monkeypatch, capsys):
                         lambda session, only_user_id=None: {"install_enabled": False, "ran": []})
     assert cli.main([]) == 0
     assert "nothing to do" in capsys.readouterr().out.lower()
+
+
+# --- freshness: the data a lineup is decided from ---------------------------
+
+
+class TestTheCycleWillNotDecideFromStaleData:
+    """Reported from real use: an Out player kept being put back in the lineup.
+
+    The user benched Kenneth Walker III on ESPN the night he was ruled out. The
+    next cycle started him again, and the next, and the next. The cycle refreshed
+    ROSTERS before writing -- slots, not injury tags -- and then optimised against
+    a player pool that could be days old, which still had him fit and ranked him
+    over the healthy back the user had promoted.
+
+    Two rules come out of it:
+    - the pool is refreshed before a lineup is decided, not just the slots it is
+      diffed against;
+    - if that refresh fails and the pool is genuinely old, nothing is written.
+      A lineup set from stale data is not a harmless no-op -- it actively undoes
+      whatever the user has fixed on ESPN since.
+    """
+
+    @staticmethod
+    def _age_the_pool(seconds: float) -> None:
+        from datetime import timedelta, timezone
+
+        from app.db import session_scope
+        from app.models import Player, utcnow
+
+        when = utcnow().astimezone(timezone.utc) - timedelta(seconds=seconds)
+        with session_scope() as s:
+            for player in s.query(Player).all():
+                player.updated_at = when
+
+    def test_the_pool_is_refreshed_before_the_lineup_is_decided(
+        self, drafted_league, monkeypatch
+    ):
+        _enable_everything(drafted_league)
+        _set_espn_cookies()
+        _patch_cycle(monkeypatch)
+        calls: list = []
+        monkeypatch.setattr(
+            automode_runner, "refresh_player_pool",
+            lambda *a, **k: calls.append(k.get("week")) or True,
+        )
+        from app.services.importer import POOL_STALE_AFTER
+
+        self._age_the_pool(POOL_STALE_AFTER + 60)
+
+        from app.db import session_scope
+
+        with session_scope() as s:
+            automode_runner.run_cycle(s)
+        assert calls, "the cycle must re-import the pool, not just the rosters"
+
+    def test_nothing_is_written_when_the_pool_cannot_be_freshened(
+        self, drafted_league, monkeypatch
+    ):
+        _enable_everything(drafted_league)
+        _set_espn_cookies()
+        captured = _patch_cycle(monkeypatch)
+        # ESPN unreachable: the refresh fails and the pool stays old.
+        monkeypatch.setattr(automode_runner, "refresh_player_pool", lambda *a, **k: False)
+        self._age_the_pool(60 * 60 * 24 * 3)
+
+        from app.db import session_scope
+
+        with session_scope() as s:
+            result = automode_runner.run_cycle(s)
+
+        assert not captured, "a lineup must not be written from a three-day-old pool"
+        actions = [a for r in result["ran"] if r["user"] == "tester" for a in r["actions"]]
+        lineup = next(a for a in actions if a["tier"] == "lineup")
+        assert lineup["status"] == "skipped"
+
+        # And it is said out loud -- silence here reads as "your lineup is set".
+        from app.models import AutoModeRun
+
+        with session_scope() as s:
+            rows = s.query(AutoModeRun).filter(AutoModeRun.tier == "lineup").all()
+            assert any(r.status == "needs_attention" for r in rows)
+            assert any("could not be refreshed" in (r.summary or "") for r in rows)
+
+    def test_a_fresh_pool_with_no_week_projections_still_runs(
+        self, drafted_league, monkeypatch
+    ):
+        """Missing week numbers are not a reason to stand down for three days.
+
+        ESPN is not always quick to publish a new week's projections. Those
+        degrade to labelled season averages; an old injury tag just lies. So age
+        is the bar, and a freshly imported pool runs even with no week splits.
+        """
+        _enable_everything(drafted_league)
+        _set_espn_cookies()
+        captured = _patch_cycle(monkeypatch)
+        monkeypatch.setattr(automode_runner, "refresh_player_pool", lambda *a, **k: False)
+        monkeypatch.setattr(automode_runner, "pool_is_current", lambda *a, **k: False)
+        self._age_the_pool(5)  # imported moments ago
+
+        from app.db import session_scope
+
+        with session_scope() as s:
+            automode_runner.run_cycle(s)
+        assert captured, "a fresh pool must still set the lineup"
