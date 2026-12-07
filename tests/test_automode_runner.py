@@ -348,6 +348,55 @@ class TestOneLockedPlayerDoesNotCostTheLineup:
         ]
 
     @staticmethod
+    def _cascade():
+        """The real shape of fixing an inactive starter, in the diff's own order.
+
+        Benching an inactive receiver frees his slot for the flex player, whose
+        slot is then filled from the bench. The optimiser emits the fills first.
+        """
+        from app.espn.lineup_write import LineupMove
+
+        return [
+            LineupMove(espn_player_id=5, name="Flex WR", from_slot="FLEX", to_slot="WR"),
+            LineupMove(espn_player_id=6, name="Bench RB", from_slot="BE", to_slot="FLEX"),
+            LineupMove(espn_player_id=2, name="Higgins", from_slot="WR", to_slot="BE"),
+        ]
+
+    #: Starting slots and how many of each -- two receiver slots, one flex.
+    CAPACITY = {"WR": 2, "RB": 2, "FLEX": 1}
+
+    @classmethod
+    def _slot_aware_sender(cls, locked: set[int], occupied: dict):
+        """ESPN, near enough.
+
+        A batch is refused if it would overfill a starting slot, or if it
+        touches a player whose game has kicked off. The bench is unlimited.
+        """
+        from app.espn.lineup_write import LineupResult
+
+        state = dict(occupied)
+
+        def refuse(batch):
+            return LineupResult(ok=False, status_code=400, url="u",
+                                moves=list(batch), response="{}")
+
+        def send(batch):
+            if any(m.espn_player_id in locked for m in batch):
+                return refuse(batch)
+            trial = dict(state)
+            for move in batch:
+                trial[move.espn_player_id] = move.to_slot
+            for slot, capacity in cls.CAPACITY.items():
+                if sum(1 for s in trial.values() if s == slot) > capacity:
+                    return refuse(batch)
+            state.clear()
+            state.update(trial)
+            return LineupResult(ok=True, status_code=200, url="u",
+                                moves=list(batch), response="{}")
+
+        return send, state
+
+    @staticmethod
     def _sender(locked: set[int]):
         """ESPN: refuses any batch containing a locked player, as it really does."""
         from app.espn.lineup_write import LineupResult
@@ -393,3 +442,78 @@ class TestOneLockedPlayerDoesNotCostTheLineup:
         assert result.ok is False and applied == []
         assert [m.espn_player_id for m in refused] == [1]
         assert len(sent) == 1
+
+
+class TestFixingAnInactiveStarterIsAChainNotASwap:
+    """Asked directly: it should not warn me, it should move somebody in.
+
+    "Potentially move a flex player to the slot where Tee Higgins was and then
+    move another player into the flex spot."
+
+    That is what the optimiser already computes -- it rebuilds the whole lineup
+    rather than patching one slot, so the chain falls out of the diff. What did
+    not work was sending that chain one move at a time, which is what the
+    locked-player fallback does. The diff emits the fills before the vacate, so
+    every fill was refused for a slot that was still occupied and only the
+    vacate landed: an empty receiver slot and no replacement.
+    """
+
+    _slot_aware_sender = TestOneLockedPlayerDoesNotCostTheLineup._slot_aware_sender
+    _cascade = staticmethod(TestOneLockedPlayerDoesNotCostTheLineup._cascade)
+
+    #: Higgins projects nothing, so benching him can never cost anything.
+    FREE = {2}
+
+    def test_the_whole_chain_lands_one_move_at_a_time(self):
+        # Player 9 is locked and in the batch, so ESPN refuses it whole and the
+        # fallback has to carry the chain by itself.
+        occupied = {1: "WR", 2: "WR", 5: "FLEX", 6: "BE"}
+        send, state = self._slot_aware_sender(locked=set(), occupied=occupied)
+        moves = self._cascade()
+
+        # Force the fallback: refuse the batch once, then behave normally.
+        calls = {"n": 0}
+
+        def flaky(batch):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                from app.espn.lineup_write import LineupResult
+
+                return LineupResult(ok=False, status_code=400, url="u",
+                                    moves=list(batch), response="{}")
+            return send(batch)
+
+        result, applied, refused = automode_runner._send_lineup(
+            flaky, moves, safe_to_bench=self.FREE
+        )
+        assert refused == [], "every move in the chain is possible in the right order"
+        assert len(applied) == 3 and result.ok
+        assert state[2] == "BE" and state[5] == "WR" and state[6] == "FLEX"
+
+    def test_a_starter_with_points_is_not_benched_on_his_own(self):
+        """The guard: a partial apply must not be able to cost points.
+
+        If the man replacing him is locked, benching a player who was going to
+        score leaves a hole. Leave it for the next cycle instead.
+        """
+        from app.espn.lineup_write import LineupMove, LineupResult
+
+        moves = [
+            LineupMove(espn_player_id=5, name="Locked WR", from_slot="BE", to_slot="WR"),
+            LineupMove(espn_player_id=1, name="Good WR", from_slot="WR", to_slot="BE"),
+        ]
+        sent = []
+
+        def send(batch):
+            sent.append(list(batch))
+            ok = len(sent) > 1 and all(m.espn_player_id != 5 for m in batch)
+            return LineupResult(ok=ok, status_code=200 if ok else 400, url="u",
+                                moves=list(batch), response="{}")
+
+        _, applied, refused = automode_runner._send_lineup(
+            send, moves, safe_to_bench=set()
+        )
+        assert applied == [], "nothing may move if the replacement cannot"
+        assert len(refused) == 2
+        assert all(m.espn_player_id != 1 for b in sent[1:] for m in b), \
+            "the scoring starter must never be benched alone"

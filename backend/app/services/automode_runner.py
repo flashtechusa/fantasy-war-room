@@ -98,27 +98,57 @@ def _week(settings) -> int:
         return 1
 
 
-def _send_lineup(send, moves):
+#: Slots a move can send somebody to that take them OUT of the lineup.
+BENCHING_SLOTS = {"BE", "IR"}
+
+
+def _send_lineup(send, moves, safe_to_bench: set[int] | None = None):
     """Write the lineup, and do not let one impossible move cost the others.
 
     ESPN takes a lineup change as a single transaction: if any item is refused
-    the whole batch is, and nothing moves. That became important the moment this
-    cycle started running on Sunday afternoons, because ESPN locks each player
-    when HIS game kicks off -- so a batch holding one early-game player and
-    three late ones would be refused in full, every cycle, for the rest of the
-    day, and the three movable ones would sit wrong.
+    the whole batch is, and nothing moves. That matters now the cycle runs on
+    Sunday afternoons, because ESPN locks each player when HIS game kicks off --
+    so a batch holding one early-game player and three late ones would be
+    refused in full, every cycle, for the rest of the day.
 
-    So: try the batch, and if ESPN refuses it, go through the moves one at a
-    time. Each is independently valid (they came from one diff against the
-    roster ESPN just gave us), and the ones it will take, it takes. Returns the
-    result to report, the moves that landed, and the ones refused.
+    The fallback is to send the moves one at a time. Two things make that safe,
+    and both were learned the hard way:
+
+    ORDER. Fixing a lineup is usually a chain, not a swap. Benching an inactive
+    receiver frees his slot for the flex player, whose slot is then filled from
+    the bench. The diff emits those fills BEFORE the vacate, which is fine for
+    one atomic batch and useless one at a time -- each fill is refused because
+    the slot it wants is still occupied, and only the vacate lands. That leaves
+    an empty starting slot and no replacement, which is worse than not trying.
+    So the fallback empties slots first and fills them after.
+
+    WHAT MAY BE VACATED. A partial apply must not be able to cost points. A
+    player projected at zero -- out, inactive, on bye -- is free to bench: if
+    his replacement then turns out to be locked, an empty slot scores exactly
+    what he would have. Anyone with real points to lose is left alone here; the
+    next cycle can try the whole batch again, by which time the lock that
+    refused it may be the only thing that has changed.
     """
     result = send(moves)
-    if result.ok or len(moves) < 2:
-        return result, (list(moves) if result.ok else []), ([] if result.ok else list(moves))
+    if result.ok:
+        return result, list(moves), []
+    if len(moves) < 2:
+        return result, [], list(moves)
 
-    applied, refused, last_ok = [], [], None
+    safe_to_bench = safe_to_bench if safe_to_bench is not None else set()
+    vacates, fills, held = [], [], []
     for move in moves:
+        if move.to_slot in BENCHING_SLOTS:
+            if move.espn_player_id in safe_to_bench:
+                vacates.append(move)
+            else:
+                # Benching him alone could leave a hole we cannot fill.
+                held.append(move)
+        else:
+            fills.append(move)
+
+    applied, refused, last_ok = [], list(held), None
+    for move in vacates + fills:
         single = send([move])
         if single.ok:
             applied.append(move)
@@ -199,7 +229,12 @@ def _apply_lineup(session, league, settings, user, mine) -> dict:
             moves=batch,
         )
 
-    result, moves, refused = _send_lineup(send, moves)
+    # Anyone projected at nothing this week is free to bench even if the move
+    # that replaces him fails -- an empty slot scores what he would have.
+    free_to_bench = {
+        p.espn_player_id for p in roster if (p.projected_points or 0.0) <= 0.05
+    }
+    result, moves, refused = _send_lineup(send, moves, safe_to_bench=free_to_bench)
     # A separate transaction: leagues differ on what tag ESPN will accept in an IR
     # slot, and a refused stash must not take the week's lineup down with it.
     stash_result = send(stash) if (result.ok and stash) else None

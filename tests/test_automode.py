@@ -557,3 +557,71 @@ class TestTheCycleNeverStartsARuledOutPlayer:
                 current[move.espn_player_id] = move.to_slot
             assert current[2] == "RB", f"cycle {cycle} benched the man who can play"
             assert current[1] == "BE"
+
+
+class TestAnInactiveStarterIsReplacedNotJustBenched:
+    """Asked directly: it should not warn me, it should move somebody in.
+
+    "Potentially move a flex player to the slot where Tee Higgins was and then
+    move another player into the flex spot."
+
+    That is a chain, not a swap, and it is what the optimiser produces -- it
+    rebuilds the whole lineup from the roster rather than patching the one slot
+    that went wrong, so the knock-on moves fall out of the diff for free.
+    Pinned here because it is the behaviour the user asked for by name.
+    """
+
+    @staticmethod
+    def _roster():
+        from app.engine.weekly import WeeklyPlayer
+
+        def p(pid, name, pos, week_points, season, injury=None):
+            return WeeklyPlayer(
+                espn_player_id=pid, name=name, position=pos, week=13,
+                week_points=week_points, season_points=season,
+                injury_status=injury,
+            ).as_roster_player(use_week=True)
+
+        return [
+            p(1, "WR1", "WR", 18.0, 200),
+            p(2, "Higgins", "WR", 0.0, 190, "OUT"),
+            p(3, "RB1", "RB", 16.0, 180),
+            p(4, "RB2", "RB", 12.0, 150),
+            p(5, "Flex WR", "WR", 9.0, 120),
+            p(6, "Bench RB", "RB", 8.0, 110),
+            p(7, "Bench scrub", "WR", 2.0, 40),
+        ]
+
+    @staticmethod
+    def _shape():
+        from app.engine.league_shape import LeagueShape
+
+        return LeagueShape.from_slots(
+            10, {"WR": 2, "RB": 2, "FLEX": 1}, bench_slots=4
+        )
+
+    def test_the_flex_moves_up_and_the_bench_fills_the_flex(self):
+        current = {1: "WR", 2: "WR", 3: "RB", 4: "RB", 5: "FLEX", 6: "BE", 7: "BE"}
+        moves = automode.lineup_moves(self._roster(), self._shape(), current)
+        by_id = {m.espn_player_id: (m.from_slot, m.to_slot) for m in moves}
+
+        assert by_id[2] == ("WR", "BE"), "the inactive man comes out"
+        assert by_id[5] == ("FLEX", "WR"), "the flex player moves up into his slot"
+        assert by_id[6] == ("BE", "FLEX"), "and the bench fills the flex"
+        assert len(moves) == 3, "no other slot should be disturbed"
+
+    def test_no_starting_slot_is_left_empty(self):
+        current = {1: "WR", 2: "WR", 3: "RB", 4: "RB", 5: "FLEX", 6: "BE", 7: "BE"}
+        moves = automode.lineup_moves(self._roster(), self._shape(), current)
+        after = dict(current)
+        for move in moves:
+            after[move.espn_player_id] = move.to_slot
+        filled = [slot for slot in after.values() if slot not in {"BE", "IR"}]
+        assert sorted(filled) == ["FLEX", "RB", "RB", "WR", "WR"]
+
+    def test_the_best_bench_player_is_the_one_promoted(self):
+        """Not merely *a* body -- the right one."""
+        current = {1: "WR", 2: "WR", 3: "RB", 4: "RB", 5: "FLEX", 6: "BE", 7: "BE"}
+        moves = automode.lineup_moves(self._roster(), self._shape(), current)
+        promoted = {m.espn_player_id for m in moves if m.from_slot == "BE"}
+        assert promoted == {6}, "the 8-point back, not the 2-point scrub"
