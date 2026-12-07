@@ -61,6 +61,40 @@ PRIORITY_REFERENCE_POINTS = 25.0
 #: somebody off the wire that week instead of having carried him all season.
 INSURANCE_FLOOR_SHARE = 0.2
 
+#: Positions you rent for a matchup rather than roster for a season. Nobody
+#: holds a defense because it is good in the abstract; they hold the one playing
+#: the right opponent on Sunday, and swap it next week.
+STREAMING_POSITIONS = {"DST", "K"}
+
+#: How much of a waiver target's worth is this week versus the rest of the year,
+#: as (season, week).
+#:
+#: Reported from real use, twice in a month: "the app says the 49ers but I think
+#: the Bengals" and "my kicker is on bye, which of these two". Both were one-week
+#: decisions dominated by the opponent, and the app ranked the candidates on
+#: rest-of-season averages -- which average over every opponent and so discard
+#: the only fact that mattered. It had no answer, so the user had to ask.
+#:
+#: The matchup is not missing from the data. ESPN's weekly projection already
+#: accounts for the opponent; we were simply not using it where it decides the
+#: question. For a streaming position we lean on it instead of building a
+#: matchup model of our own on top -- which would double-count ESPN's own
+#: adjustment and over-react to a soft draw.
+SEASON_WEEK_BLEND = (0.7, 0.3)
+STREAMING_BLEND = (0.25, 0.75)
+
+
+def blend_weights(player: WeeklyPlayer) -> tuple[float, float]:
+    """(season, week) weights for this player's worth on the wire."""
+    if player.position not in STREAMING_POSITIONS:
+        return SEASON_WEEK_BLEND
+    # No real published number for the week -- the "weekly" figure is the season
+    # average wearing a hat, and leaning on it would just be theatre.
+    if not getattr(player, "week_projection_is_real", True):
+        return SEASON_WEEK_BLEND
+    return STREAMING_BLEND
+
+
 #: FAAB: the share of your remaining budget a full-point upgrade is worth.
 #: Tuned so a genuine league-winner lands near a third of the budget and a
 #: streamer lands in low single digits.
@@ -172,13 +206,25 @@ def best_streamer(
 
     `unavailable_week` is for a bye you are covering: a man who is off that same
     week is no fallback for it, however good he is the rest of the time.
+
+    Ranked on this week's projection for a streaming position, because that is
+    the week you would actually be claiming him for -- EXCEPT when covering a
+    future bye, where this Sunday's matchup says nothing about that one and we
+    hold no projection for it. There the season rate is the better guess.
     """
     options = [
         p for p in free_agents
         if p.position == position and p.espn_player_id != exclude
         and not (unavailable_week and p.bye_week == unavailable_week)
     ]
-    return max(options, key=lambda p: p.season_points, default=None)
+
+    def worth(p: WeeklyPlayer) -> float:
+        if unavailable_week:
+            return p.season_points
+        _, week_w = blend_weights(p)
+        return p.week_points if week_w > 0.5 else p.season_points
+
+    return max(options, key=worth, default=None)
 
 
 def insurance_value(
@@ -507,9 +553,10 @@ def recommend_waivers(
         cover = INSURANCE_DISCOUNT
         if target.covers_byes:
             cover = BYE_COVER_DISCOUNT
+        season_w, week_w = blend_weights(target.player)
         blended = (
-            target.season_gain * 0.7
-            + target.week_gain * 0.3
+            target.season_gain * season_w
+            + target.week_gain * week_w
             + target.insurance_gain * cover
         )
         target.priority = round(
@@ -523,7 +570,7 @@ def recommend_waivers(
             # blended figure had the app asking for 37 of 100 FAAB for a third
             # quarterback. What you would pay to cover a maybe is not what you
             # would pay to win a week.
-            upgrade = target.season_gain * 0.7 + target.week_gain * 0.3
+            upgrade = target.season_gain * season_w + target.week_gain * week_w
             pct = min(max(upgrade, 0.0) / FAAB_POINTS_PER_PERCENT, 60.0)
             target.faab_pct = round(max(pct, 0.0), 1)
             target.faab_bid = max(1, int(round(budget * target.faab_pct / 100)))
