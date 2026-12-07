@@ -98,6 +98,38 @@ def _week(settings) -> int:
         return 1
 
 
+def _send_lineup(send, moves):
+    """Write the lineup, and do not let one impossible move cost the others.
+
+    ESPN takes a lineup change as a single transaction: if any item is refused
+    the whole batch is, and nothing moves. That became important the moment this
+    cycle started running on Sunday afternoons, because ESPN locks each player
+    when HIS game kicks off -- so a batch holding one early-game player and
+    three late ones would be refused in full, every cycle, for the rest of the
+    day, and the three movable ones would sit wrong.
+
+    So: try the batch, and if ESPN refuses it, go through the moves one at a
+    time. Each is independently valid (they came from one diff against the
+    roster ESPN just gave us), and the ones it will take, it takes. Returns the
+    result to report, the moves that landed, and the ones refused.
+    """
+    result = send(moves)
+    if result.ok or len(moves) < 2:
+        return result, (list(moves) if result.ok else []), ([] if result.ok else list(moves))
+
+    applied, refused, last_ok = [], [], None
+    for move in moves:
+        single = send([move])
+        if single.ok:
+            applied.append(move)
+            last_ok = single
+        else:
+            refused.append(move)
+    # Report success if anything at all got through: the lineup did change, and
+    # the refusals are called out separately by name.
+    return (last_ok or result), applied, refused
+
+
 def _apply_lineup(session, league, settings, user, mine) -> dict:
     """Set this user's optimal lineup on ESPN. The same write the Auto tab makes."""
     from ..espn import lineup_write
@@ -167,7 +199,7 @@ def _apply_lineup(session, league, settings, user, mine) -> dict:
             moves=batch,
         )
 
-    result = send(moves)
+    result, moves, refused = _send_lineup(send, moves)
     # A separate transaction: leagues differ on what tag ESPN will accept in an IR
     # slot, and a refused stash must not take the week's lineup down with it.
     stash_result = send(stash) if (result.ok and stash) else None
@@ -177,6 +209,15 @@ def _apply_lineup(session, league, settings, user, mine) -> dict:
         "Lineup already optimal -- no change." if not moves
         else "; ".join(f"{m.name} {m.from_slot}->{m.to_slot}" for m in moves)
     )
+    if refused:
+        # Almost always a player whose game has already kicked off. Nothing to
+        # fix and nothing we could have done differently -- but the user should
+        # not have to guess why one name did not move.
+        _log(session, user, "lineup", "needs_attention",
+             "ESPN would not move " +
+             ", ".join(m.name for m in refused) +
+             ". Usually that means their game has already started, so the slot "
+             "is locked for the week. The rest of the lineup was set.")
     if stash_result is not None and not stash_result.ok:
         _log(session, user, "lineup", "needs_attention",
              f"ESPN refused the IR move for "

@@ -30,6 +30,10 @@ class RosterPlayer:
     pro_team: str = ""
     vor: float = 0.0
     injury_status: str = "ACTIVE"
+    #: False when ESPN published this week's projections and left him out of
+    #: them -- its own way of saying he is not expected to take the field. Only
+    #: ever set on a player scored for a week; season-long rosters leave it True.
+    expected_to_play: bool = True
 
 
 @dataclass
@@ -58,8 +62,16 @@ CANNOT_PLAY_STATUSES = {"OUT", "INJURY_RESERVE", "SUSPENSION"}
 
 
 def cannot_play(player: RosterPlayer) -> bool:
-    """True when this player is ruled out, by tag."""
-    return (getattr(player, "injury_status", "") or "").upper() in CANNOT_PLAY_STATUSES
+    """True when this player is not taking the field, by tag or by ESPN's own week.
+
+    Two independent sources, because they fail at different times. The tag is
+    fast but ours to keep current; being left out of a published week is ESPN's
+    own statement and arrives whenever ESPN decides, including the Sunday
+    morning a man is ruled inactive an hour before kickoff.
+    """
+    if (getattr(player, "injury_status", "") or "").upper() in CANNOT_PLAY_STATUSES:
+        return True
+    return not getattr(player, "expected_to_play", True)
 
 
 def build_optimal_lineup(

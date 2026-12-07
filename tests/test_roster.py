@@ -335,3 +335,52 @@ class TestARuledOutPlayerNeverTakesASlot:
         lineup = build_optimal_lineup(roster, shape)
         starters = {s.player.name for s in lineup.starters if s.player}
         assert "Hurt Star" in starters
+
+
+class TestESPNLeavingHimOutOfTheWeek:
+    """Reported from real use: Tee Higgins was started while inactive.
+
+    He was officially QUESTIONABLE, so no tag ruled him out -- but ESPN had
+    already published week-13 projections with him at 0.0, which is ESPN saying
+    he is not taking the field. That signal is independent of the injury tag and
+    arrives on ESPN's own clock, including the Sunday morning a man is scratched
+    ninety minutes before kickoff.
+    """
+
+    def test_a_player_espn_left_out_of_the_week_does_not_start(self, shape):
+        from app.engine.weekly import WeeklyPlayer
+
+        scratched = WeeklyPlayer(
+            espn_player_id=1, name="Scratched Star", position="WR", week=13,
+            week_points=0.0, season_points=210.0, injury_status="QUESTIONABLE",
+            week_projection_missing=True,
+        ).as_roster_player(use_week=True)
+        healthy = [
+            WeeklyPlayer(
+                espn_player_id=i, name=f"Starter {i}", position="WR", week=13,
+                week_points=0.0, season_points=50.0,
+            ).as_roster_player(use_week=True)
+            for i in (2, 3)
+        ]
+        # Two WR slots and a FLEX; four bodies, so one has to sit.
+        bench_wr = WeeklyPlayer(
+            espn_player_id=4, name="Starter 4", position="WR", week=13,
+            week_points=0.0, season_points=40.0,
+        ).as_roster_player(use_week=True)
+
+        lineup = build_optimal_lineup(
+            [scratched, *healthy, bench_wr], shape, prefer_available=True
+        )
+        starters = {s.player.name for s in lineup.starters if s.player}
+        assert "Scratched Star" not in starters
+
+    def test_season_long_value_ignores_one_missing_week(self):
+        """He is still a WR1 to trade for. Only the week writes him off."""
+        from app.engine.weekly import WeeklyPlayer
+
+        player = WeeklyPlayer(
+            espn_player_id=1, name="Scratched Star", position="WR", week=13,
+            week_points=0.0, season_points=210.0, week_projection_missing=True,
+        )
+        assert player.as_roster_player(use_week=False).expected_to_play is True
+        assert player.as_roster_player(use_week=True).expected_to_play is False

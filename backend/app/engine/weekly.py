@@ -86,6 +86,9 @@ class WeeklyPlayer:
             pro_team=self.pro_team,
             vor=self.vor,
             injury_status=self.injury_status,
+            # Only meaningful for a week. A season-long valuation must not write
+            # a player off because he is missing from one scoring period.
+            expected_to_play=not (use_week and self.week_projection_missing),
         )
 
 

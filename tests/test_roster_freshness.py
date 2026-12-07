@@ -225,3 +225,61 @@ def test_the_week_screen_is_told_the_exact_writes(drafted_league):
     for move in body["pending_moves"]:
         assert set(move) == {"espn_player_id", "name", "from_slot", "to_slot"}
         assert move["from_slot"] != move["to_slot"], "a move must actually move someone"
+
+
+class TestInjuryTagsRideAlongWithTheRoster:
+    """Reported from real use: an inactive player was left startable.
+
+    Tee Higgins was ruled out on a Sunday morning. The tag was never missing --
+    every roster entry ESPN hands us carries `injuryStatus`, and we read it,
+    stored it on the team blob, and then decided the lineup from the player
+    pool's much older copy of the same field. The pool re-imports on its own
+    slow clock; the roster refresh runs on page loads and before every write.
+
+    So the cheap refresh now carries the tags through. It costs nothing -- the
+    data is already in the response we parsed.
+    """
+
+    @staticmethod
+    def _refresh(status_on_roster: str):
+        """Set one pooled player QUESTIONABLE, then hand ESPN's roster back."""
+        from app.db import session_scope
+        from app.models import League, Player
+        from app.services.importer import _refresh_injury_tags
+
+        with session_scope() as s:
+            league = s.query(League).first()
+            player = s.query(Player).filter(
+                Player.season == league.season, Player.source == league.source
+            ).first()
+            player.injury_status = "QUESTIONABLE"
+            player.injured = False
+            s.flush()
+            pid, before = player.espn_player_id, player.updated_at
+
+            _refresh_injury_tags(s, league, [{"roster": [
+                {"espn_player_id": pid, "name": player.name,
+                 "injury_status": status_on_roster},
+            ]}])
+            s.flush()
+            return player.injury_status, player.injured, before, player.updated_at
+
+    def test_a_tag_that_changed_on_espn_reaches_the_pool(self, drafted_league):
+        status, injured, _, _ = self._refresh("OUT")
+        assert status == "OUT" and injured is True
+
+    def test_the_pool_clock_is_not_reset_by_a_roster_refresh(self, drafted_league):
+        """The trap in doing this at all.
+
+        Pool staleness is measured from `Player.updated_at`, and that is what
+        makes the cycle re-import projections and refuse to write from old data.
+        Stamping it here would make a stale pool look freshly imported and
+        quietly switch that protection off.
+        """
+        _, _, before, after = self._refresh("OUT")
+        assert after == before
+
+    def test_an_unchanged_tag_is_left_alone(self, drafted_league):
+        status, _, before, after = self._refresh("QUESTIONABLE")
+        assert status == "QUESTIONABLE"
+        assert after == before

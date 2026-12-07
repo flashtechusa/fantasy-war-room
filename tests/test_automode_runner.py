@@ -320,3 +320,76 @@ class TestTheCycleWillNotDecideFromStaleData:
         with session_scope() as s:
             automode_runner.run_cycle(s)
         assert captured, "a fresh pool must still set the lineup"
+
+
+# --- Sunday: locked players, and the rest of the lineup ---------------------
+
+
+class TestOneLockedPlayerDoesNotCostTheLineup:
+    """The cycle now runs on Sunday afternoons, which it never used to.
+
+    It was blacked out from 11:00, so the most valuable run of the week -- the
+    one after the inactive reports, about ninety minutes before kickoff -- never
+    happened. Tee Higgins was declared inactive and started anyway.
+
+    Running in that window brings ESPN's per-player locks into play: a man whose
+    game has kicked off cannot be moved, and ESPN takes a lineup change as one
+    transaction, so a single locked player would otherwise refuse the whole
+    batch and leave three movable players sitting wrong for the rest of the day.
+    """
+
+    @staticmethod
+    def _moves(*ids):
+        from app.espn.lineup_write import LineupMove
+
+        return [
+            LineupMove(espn_player_id=i, name=f"Player {i}", from_slot="BE", to_slot="WR")
+            for i in ids
+        ]
+
+    @staticmethod
+    def _sender(locked: set[int]):
+        """ESPN: refuses any batch containing a locked player, as it really does."""
+        from app.espn.lineup_write import LineupResult
+
+        sent: list[list] = []
+
+        def send(batch):
+            sent.append(list(batch))
+            ok = not any(m.espn_player_id in locked for m in batch)
+            return LineupResult(
+                ok=ok, status_code=200 if ok else 400, url="u",
+                moves=list(batch), response="{}",
+            )
+
+        return send, sent
+
+    def test_the_movable_players_still_move(self):
+        send, sent = self._sender(locked={2})
+        moves = self._moves(1, 2, 3)
+        result, applied, refused = automode_runner._send_lineup(send, moves)
+
+        assert [m.espn_player_id for m in applied] == [1, 3]
+        assert [m.espn_player_id for m in refused] == [2]
+        assert result.ok is True
+        # The batch first, then one at a time -- not one-at-a-time by default.
+        assert len(sent[0]) == 3 and all(len(b) == 1 for b in sent[1:])
+
+    def test_a_clean_batch_is_sent_once(self):
+        send, sent = self._sender(locked=set())
+        result, applied, refused = automode_runner._send_lineup(send, self._moves(1, 2, 3))
+        assert result.ok and len(applied) == 3 and refused == []
+        assert len(sent) == 1, "no retry when ESPN took the batch"
+
+    def test_everything_locked_is_reported_not_claimed(self):
+        send, _ = self._sender(locked={1, 2})
+        result, applied, refused = automode_runner._send_lineup(send, self._moves(1, 2))
+        assert applied == [] and len(refused) == 2
+        assert result.ok is False
+
+    def test_a_single_refused_move_is_not_retried(self):
+        send, sent = self._sender(locked={1})
+        result, applied, refused = automode_runner._send_lineup(send, self._moves(1))
+        assert result.ok is False and applied == []
+        assert [m.espn_player_id for m in refused] == [1]
+        assert len(sent) == 1

@@ -13,9 +13,16 @@
     (see automode_runner.py). Setting a lineup is idempotent and reversible, so a
     frequent cadence is fine.
 
-    Like auto-update.ps1 this skips the Sunday game window: a lineup should be
-    finalised BEFORE kickoff, and ESPN locks players once their game starts, so
-    there is nothing useful to do mid-games.
+    It runs on Sunday too, including during the games. That is the opposite of
+    what this script used to do, and the change was paid for in a lost starter:
+    Tee Higgins was declared inactive about ninety minutes before kickoff and
+    this cycle, blacked out from 11:00, had last run at 10:07 and never saw it.
+
+    Game-day inactives are the most valuable thing Auto Mode can catch, and they
+    all land inside the window that used to be skipped. ESPN locks each player
+    when HIS game starts, not when the day starts, so the late slates stay
+    movable all afternoon -- and a move ESPN refuses because a player is locked
+    is refused harmlessly (the cycle retries the rest one at a time).
 
 .EXAMPLE
     # Register: check every 60 minutes (default).
@@ -30,9 +37,11 @@ param(
     [int]$Port          = 8000,
     # Register the recurring schedule instead of running a cycle now.
     [switch]$Register,
-    # How often to run, in minutes.
-    [int]$EveryMinutes = 60,
-    # Run even inside the Sunday game window.
+    # How often to run, in minutes. Thirty rather than sixty: the gap between an
+    # inactive report and kickoff is about ninety minutes, and an hourly cadence
+    # can spend most of it asleep.
+    [int]$EveryMinutes = 30,
+    # Kept for compatibility; the Sunday window is no longer skipped.
     [switch]$Force
 )
 
@@ -69,17 +78,14 @@ if ($Register) {
         -Trigger $trigger -Settings $settings -User 'SYSTEM' -RunLevel Highest -Force | Out-Null
 
     Write-Host "Registered. Running the Auto Mode cycle every $EveryMinutes minutes." -ForegroundColor Green
-    Write-Host "Sunday 11:00-20:00 is skipped (lineups lock at kickoff)."
+    Write-Host "Sundays included: inactives land ~90 minutes before kickoff."
     Write-Host "Log: $log"
     exit 0
 }
 
-# ------------------------------------------------------------------- guard --
-$now = Get-Date
-if (-not $Force -and $now.DayOfWeek -eq 'Sunday' -and $now.Hour -ge 11 -and $now.Hour -lt 20) {
-    Write-Log "Sunday game window -- skipping Auto Mode cycle."
-    exit 0
-}
+# No Sunday guard. Setting a lineup is idempotent and reversible, ESPN enforces
+# its own per-player locks, and the hours this used to skip are the ones that
+# decide a week: inactives are announced about ninety minutes before kickoff.
 
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
 

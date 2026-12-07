@@ -385,12 +385,56 @@ def _upsert_teams(
         if team_id not in seen:
             session.delete(team)
 
+    _refresh_injury_tags(session, league, teams)
+
     # If config didn't identify a team, fall back to the configured draft slot.
     if not any(t.is_mine for t in league.teams) and settings.my_draft_slot:
         for team in league.teams:
             if team.draft_slot == settings.my_draft_slot:
                 team.is_mine = True
                 break
+
+
+def _refresh_injury_tags(session: Session, league: League, teams: list[dict]) -> None:
+    """Carry the injury tags on ESPN's roster payload through to the player pool.
+
+    Reported from real use: Tee Higgins was ruled inactive on a Sunday morning
+    and the app still had him startable. The tags were not missing from ESPN --
+    every roster entry it hands us carries `injuryStatus`, and we were reading
+    it, storing it on the team blob, and then deciding lineups from the player
+    pool's much older copy. The pool is only re-imported on its own slow clock.
+
+    So the cheap teams-only refresh -- which runs on page loads and before every
+    write -- now updates the tags too. It costs nothing: the data is already in
+    the response we just parsed.
+
+    `updated_at` is deliberately NOT touched. It is how pool staleness is
+    measured, and a roster refresh does not bring new projections; stamping it
+    here would make a stale pool look fresh and stop the real import happening.
+    """
+    tags: dict[int, str] = {}
+    for data in teams:
+        for entry in data.get("roster") or []:
+            pid = entry.get("espn_player_id")
+            status = (entry.get("injury_status") or "").strip()
+            if pid is not None and status:
+                tags[int(pid)] = status.upper()
+    if not tags:
+        return
+
+    players = session.scalars(
+        select(Player).where(
+            Player.season == league.season,
+            Player.source == league.source,
+            Player.espn_player_id.in_(tags.keys()),
+        )
+    ).all()
+    for player in players:
+        status = tags[player.espn_player_id]
+        if (player.injury_status or "").upper() == status:
+            continue
+        player.injury_status = status
+        player.injured = status not in {"ACTIVE", "NORMAL"}
 
 
 def _is_my_team(data: dict, settings: Settings) -> bool:
