@@ -784,6 +784,64 @@ class EspnClient:
             self._http = EspnHttpClient(swid=self.swid, espn_s2=self.espn_s2)
         return self._http
 
+    # -- Phase 9: the NFL schedule ----------------------------------------
+
+    def pro_team_schedule(self) -> list[dict]:
+        """Every NFL team's season: opponent, kickoff time, and whether it locks.
+
+        One request for the whole year. ESPN keys the games by scoring period
+        and gives each one a millisecond timestamp plus its own
+        `validForLocking` flag -- so "is this player locked" is ESPN's answer,
+        not our inference from a clock.
+
+        Returned flat, one record per team per week, because every question
+        asked of a schedule here starts from a player and a player has a team.
+        """
+        from .http import FANTASY_READ_HOST
+
+        url = f"{FANTASY_READ_HOST}/apis/v3/games/ffl/seasons/{self.season}"
+        response = self.http().get(
+            url, params={"view": "proTeamSchedules_wl"}, views=["proTeamSchedules_wl"]
+        )
+        payload = response.payload or {}
+        teams = (payload.get("settings") or {}).get("proTeams") or []
+
+        names = {
+            _i(team.get("id"), 0): (team.get("abbrev") or "").upper()
+            for team in teams
+        }
+        out: list[dict] = []
+        for team in teams:
+            team_id = _i(team.get("id"), 0)
+            if team_id <= 0:      # ESPN carries a placeholder team 0 ("FA").
+                continue
+            for week_key, games in (team.get("proGamesByScoringPeriod") or {}).items():
+                week = _i(week_key, 0)
+                if week <= 0:
+                    continue
+                for game in games or []:
+                    home_id = _i(game.get("homeProTeamId"), 0)
+                    away_id = _i(game.get("awayProTeamId"), 0)
+                    if team_id not in (home_id, away_id):
+                        continue
+                    at_home = team_id == home_id
+                    opponent_id = away_id if at_home else home_id
+                    out.append({
+                        "season": self.season,
+                        "week": week,
+                        "pro_team_id": team_id,
+                        "pro_team": names.get(team_id, ""),
+                        "opponent_pro_team_id": opponent_id,
+                        "opponent": names.get(opponent_id, ""),
+                        "at_home": at_home,
+                        # ESPN sends epoch MILLISECONDS.
+                        "kickoff_ms": _i(game.get("date"), 0) or None,
+                        "valid_for_locking": bool(game.get("validForLocking", True)),
+                        "start_time_tbd": bool(game.get("startTimeTBD", False)),
+                        "espn_game_id": _i(game.get("id"), 0),
+                    })
+        return out
+
     def draft_snapshot(self, player_names: dict[int, str] | None = None) -> DraftFeedSnapshot:
         """Read the draft board straight from `view=mDraftDetail`.
 

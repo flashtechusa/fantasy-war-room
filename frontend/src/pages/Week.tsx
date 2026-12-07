@@ -135,6 +135,7 @@ function EspnLineup({
                   <td>
                     {player.name}
                     <InjuryTag status={player.injury_status} />
+                    <Matchup player={player} />
                     {pending.get(player.espn_player_id) && (
                       <span className="tiny" style={{ color: 'var(--warn, #d08a30)', marginLeft: 6 }}>
                         · we'd move him to {pending.get(player.espn_player_id)!.to_slot}
@@ -204,6 +205,37 @@ function EspnLineup({
  * roster ESPN will not take him back until something is dropped, so the drop is
  * chosen by hand, named, and confirmed -- never picked for you.
  */
+/** Who he plays this week, and whether that game has already kicked off.
+ *
+ * The opponent is half of every start/sit call and was simply not on screen --
+ * you had to switch to the ESPN app to see it. The lock matters more: once his
+ * game starts ESPN will not accept a move for him, so a slot that looks wrong
+ * may be one nobody can fix any more. Saying so beats letting you wonder why
+ * nothing happened.
+ */
+function Matchup({ player }: { player: WeekPlayer }) {
+  if (!player.opponent) return null
+  const kickoff = player.kickoff_at ? new Date(player.kickoff_at) : null
+  const when = kickoff
+    ? kickoff.toLocaleString(undefined, {
+        weekday: 'short',
+        hour: 'numeric',
+        minute: '2-digit',
+      })
+    : ''
+  return (
+    <span className="faint tiny" title={when}>
+      {' · '}
+      {player.at_home ? 'vs' : '@'} {player.opponent}
+      {player.locked && (
+        <span style={{ marginLeft: 4 }} title="His game has started -- ESPN will not accept a move">
+          🔒
+        </span>
+      )}
+    </span>
+  )
+}
+
 function IrReturnButton({
   player,
   onDone,
@@ -492,6 +524,7 @@ export default function Week() {
                     <td>
                       {player.name}
                       <InjuryTag status={player.injury_status} />
+                      <Matchup player={player} />
                       {player.on_bye && <span className="faint tiny"> · BYE</span>}
                       <EspnSlot move={pendingById.get(player.espn_player_id)} />
                     </td>

@@ -407,6 +407,12 @@ export interface WeekPlayer {
   week_projection_is_real: boolean
   /** ESPN published this week and left him out: not expected to play. */
   week_projection_missing?: boolean
+  /** Who his NFL team plays this week, and when it kicks off (UTC). */
+  opponent?: string
+  at_home?: boolean | null
+  kickoff_at?: string | null
+  /** His game has started, so ESPN will not accept a move for him. */
+  locked?: boolean
 }
 
 /** When our copy of the ESPN roster was last pulled. */

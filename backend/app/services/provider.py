@@ -114,6 +114,15 @@ class EspnProvider:
     def previous_draft_results(self) -> dict[int, list[dict]]:
         return self.client.previous_draft_results()
 
+    def pro_team_schedule(self) -> list[dict]:
+        """The NFL season: opponents, kickoff times, and ESPN's locking flag.
+
+        Only EspnProvider has this. The demo provider deliberately does not --
+        there is no real schedule behind synthetic players, and inventing one
+        would make the demo lie about which of its games had started.
+        """
+        return self.client.pro_team_schedule()
+
     @property
     def current_week(self) -> int:
         return self.client.current_week

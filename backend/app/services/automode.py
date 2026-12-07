@@ -21,6 +21,7 @@ would make. Nothing leaves the app.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import timezone
 
 from ..engine.roster import build_optimal_lineup
 from ..models import AutoModeRun, League, UserEspnConfig
@@ -301,6 +302,55 @@ def ir_return_message(plan: IrPlan) -> str:
     )
 
 
+def locked_player_ids(session, league, week: int, roster, now=None) -> set[int]:
+    """Who can no longer be moved, because his game has kicked off.
+
+    ESPN locks a player when HIS game starts, not when Sunday does -- which is
+    why the late slates stay editable all afternoon and the early ones do not.
+    Until the schedule was imported the app had no way to know this and found
+    out only by having a write refused, which costs the whole batch.
+
+    Two deliberate conservatisms, because a wrong answer here is expensive in
+    one direction only. Treating a movable player as locked merely leaves a
+    lineup unimproved; treating a locked one as movable gets the batch refused
+    and can leave a starting slot empty. So:
+
+      * ESPN's own `validForLocking` flag decides whether a game locks at all;
+      * a game with no kickoff time yet (`startTimeTBD`) locks nobody;
+      * a team with no row for this week -- bye, or a schedule we failed to
+        import -- locks nobody, since a missing row is ignorance, not evidence.
+    """
+    from ..models import utcnow
+    from .importer import games_for_week
+
+    now = now or utcnow()
+    games = games_for_week(session, league.season, week)
+    if not games:
+        return set()
+
+    # Rosters carry ESPN's team ABBREVIATION, not its numeric id -- the pool
+    # stores the mapped name -- so match on that, with the id as a fallback.
+    by_abbrev = {g.pro_team.upper(): g for g in games.values() if g.pro_team}
+
+    locked: set[int] = set()
+    for player in roster:
+        abbrev = (getattr(player, "pro_team", "") or "").upper()
+        game = by_abbrev.get(abbrev)
+        if game is None:
+            team_id = getattr(player, "pro_team_id", None)
+            game = games.get(int(team_id)) if team_id else None
+        if game is None or not game.valid_for_locking or game.start_time_tbd:
+            continue
+        kickoff = game.kickoff_at
+        if kickoff is None:
+            continue
+        if kickoff.tzinfo is None:      # SQLite hands back naive datetimes.
+            kickoff = kickoff.replace(tzinfo=timezone.utc)
+        if kickoff <= now:
+            locked.add(player.espn_player_id)
+    return locked
+
+
 def weekly_roster(session, league, engine, week: int, my_ids: set[int]):
     """My roster scored for THIS week, not for the season.
 
@@ -318,6 +368,35 @@ def weekly_roster(session, league, engine, week: int, my_ids: set[int]):
         session, league, engine, week, espn_player_ids=my_ids
     )
     return [p.as_roster_player(use_week=True) for p in weekly]
+
+
+def _shape_without(shape, taken_slots):
+    """The same lineup shape minus the starting slots already spoken for.
+
+    Bench and IR are not starting slots and do not shrink anything.
+    """
+    from dataclasses import replace
+
+    counts: dict[str, int] = {}
+    for slot in taken_slots:
+        label = (slot or "").upper()
+        if label and label not in _BENCH_SLOTS:
+            counts[label] = counts.get(label, 0) + 1
+    if not counts:
+        return shape
+
+    dedicated = dict(getattr(shape, "dedicated", {}) or {})
+    for label, taken in counts.items():
+        if label in dedicated:
+            dedicated[label] = max(dedicated[label] - taken, 0)
+    flex = []
+    for slot in getattr(shape, "flex", []) or []:
+        taken = counts.get(slot.label.upper(), 0)
+        remaining = max(slot.count - taken, 0)
+        if remaining:
+            flex.append(replace(slot, count=remaining))
+    dedicated = {k: v for k, v in dedicated.items() if v > 0}
+    return replace(shape, dedicated=dedicated, flex=flex)
 
 
 def _eligible_by_slot(shape) -> dict[str, set[str]]:
@@ -384,6 +463,11 @@ def lineup_moves(roster, shape, current_slots, ir_targets: dict[int, str] | None
     # optimisation rather than letting a healed-but-stuck player be picked for a
     # slot he is not free to occupy.
     active = [p for p in roster if p.espn_player_id not in ir_targets]
+    # A pinned man who is holding a STARTING slot -- a locked player mid-Sunday --
+    # takes that slot with him. Leaving the shape at full size would have the
+    # optimiser fill his flex spot with somebody else and then pin him back into
+    # it, putting two players in one slot and getting the batch refused.
+    shape = _shape_without(shape, ir_targets.values())
     # prefer_available: a player tagged OUT never takes a starting slot off a
     # player who can suit up. Zeroed projections usually settle this on their
     # own; this makes it a rule rather than an arithmetic accident.
@@ -408,7 +492,10 @@ def lineup_moves(roster, shape, current_slots, ir_targets: dict[int, str] | None
     )
 
 
-def lineup_and_ir_moves(roster, shape, current_slots: dict[int, str], plan: IrPlan):
+def lineup_and_ir_moves(
+    roster, shape, current_slots: dict[int, str], plan: IrPlan,
+    locked: set[int] | None = None,
+):
     """The week's moves, split into two ESPN transactions: lineup, then IR stash.
 
     They are deliberately separate. Leagues differ on what tag ESPN will accept in
@@ -443,6 +530,17 @@ def lineup_and_ir_moves(roster, shape, current_slots: dict[int, str], plan: IrPl
     targets.update({pid: "IR" for pid, _ in plan.blocked})
     targets.update({pid: "IR" for pid, _ in plan.from_ir})
     targets.update({pid: "BE" for pid, _ in plan.to_ir})
+
+    # And a player whose game has kicked off stays exactly where ESPN has him.
+    # Not a preference -- ESPN will not move him, and because it validates a
+    # lineup change as one transaction, including him loses the whole batch.
+    # Pinning him instead lets the optimiser do the best it can with the men who
+    # can still move, which is the honest answer at two o'clock on a Sunday.
+    for pid in (locked or set()):
+        slot = (current_slots.get(pid) or "").upper()
+        if slot:
+            targets[pid] = slot
+
     lineup = lineup_moves(roster, shape, current_slots, ir_targets=targets)
 
     # Phase two: from where phase one leaves them, onto IR.

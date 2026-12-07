@@ -675,3 +675,49 @@ class EspnPairingCode(Base):
     used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     #: Free-text note about what redeemed it ("extension 0.1.0"). Never a secret.
     redeemed_by: Mapped[str] = mapped_column(String(120), default="")
+
+
+class ProTeamGame(Base):
+    """One NFL team's game in one week: who, and exactly when it kicks off.
+
+    The app had no idea when anything was played. That is why Auto Mode could
+    only find out a move was impossible by having ESPN refuse it, why a defense
+    could be recommended with no notion of who it was facing, and why "he was
+    ruled inactive an hour before kickoff" was a story about clock times nobody
+    here could read.
+
+    ESPN serves the whole season in one request (`view=proTeamSchedules_wl`),
+    including its own `validForLocking` flag -- so this is not inference, it is
+    ESPN's answer to "does this game lock lineups".
+
+    One row per TEAM per week rather than one per game: every question asked of
+    it starts from a player, and a player has a team.
+    """
+
+    __tablename__ = "pro_team_games"
+    __table_args__ = (
+        UniqueConstraint("season", "week", "pro_team_id", name="uq_pro_team_game"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    season: Mapped[int] = mapped_column(Integer, index=True)
+    week: Mapped[int] = mapped_column(Integer, index=True)
+    #: ESPN's proTeamId, the same id the player pool carries.
+    pro_team_id: Mapped[int] = mapped_column(Integer, index=True)
+    pro_team: Mapped[str] = mapped_column(String(10), default="")
+    opponent_pro_team_id: Mapped[int] = mapped_column(Integer, default=0)
+    opponent: Mapped[str] = mapped_column(String(10), default="")
+    at_home: Mapped[bool] = mapped_column(Boolean, default=True)
+
+    #: Kickoff, stored in UTC. None when ESPN has not scheduled it yet.
+    kickoff_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    #: ESPN's own flag. A game it does not consider valid for locking must not
+    #: be used to decide that somebody can no longer be moved.
+    valid_for_locking: Mapped[bool] = mapped_column(Boolean, default=True)
+    #: ESPN has the game but not the time yet -- so it cannot lock anything.
+    start_time_tbd: Mapped[bool] = mapped_column(Boolean, default=False)
+    espn_game_id: Mapped[int] = mapped_column(Integer, default=0)
+
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

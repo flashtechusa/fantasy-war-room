@@ -208,7 +208,12 @@ def _apply_lineup(session, league, settings, user, mine) -> dict:
         roster, current, league,
         ir_return=automode.resolve_ir_return(user_config(session, user)),
     )
-    moves, stash = automode.lineup_and_ir_moves(roster, engine.shape, current, ir)
+    # Whose game has already started. At two o'clock on a Sunday this is the
+    # difference between a lineup ESPN will accept and a batch it refuses whole.
+    locked = automode.locked_player_ids(session, league, week, roster)
+    moves, stash = automode.lineup_and_ir_moves(
+        roster, engine.shape, current, ir, locked=locked
+    )
     if ir.blocked:
         # ESPN blocks every other roster move until a healed player leaves IR, so
         # this is worth saying out loud rather than leaving the user to wonder why

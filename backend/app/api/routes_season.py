@@ -40,8 +40,25 @@ router = APIRouter(prefix="/api/season", tags=["season"])
 WIRE_DEPTH_PER_POSITION = 40
 
 
-def _serialize_player(player: WeeklyPlayer) -> dict:
+def _game_fields(game, locked: bool) -> dict:
+    """Who he plays, when, and whether that has already started."""
+    if game is None:
+        return {"opponent": "", "at_home": None, "kickoff_at": None, "locked": False}
     return {
+        "opponent": game.opponent or "",
+        "at_home": bool(game.at_home),
+        "kickoff_at": game.kickoff_at,
+        "locked": locked,
+    }
+
+
+def _serialize_player(player: WeeklyPlayer, games=None, locked_ids=None) -> dict:
+    game = None
+    if games:
+        game = games.get((player.pro_team or "").upper())
+    out = _game_fields(game, player.espn_player_id in (locked_ids or set()))
+    return {
+        **out,
         "espn_player_id": player.espn_player_id,
         "name": player.name,
         "position": player.position,
@@ -56,6 +73,26 @@ def _serialize_player(player: WeeklyPlayer) -> dict:
         "week_projection_is_real": player.week_projection_is_real,
         "week_projection_missing": player.week_projection_missing,
     }
+
+
+def _schedule_context(session, league, week: int, roster):
+    """({team abbrev: game}, {locked player ids}) for this week.
+
+    Never raises. A missing schedule means the screen shows no opponents and
+    nobody is treated as locked, which is how the app behaved before it had one
+    -- degraded, not broken.
+    """
+    try:
+        from ..services import automode
+        from ..services.importer import games_for_week
+
+        games = games_for_week(session, league.season, week)
+        by_abbrev = {g.pro_team.upper(): g for g in games.values() if g.pro_team}
+        locked = automode.locked_player_ids(session, league, week, roster)
+        return by_abbrev, locked
+    except Exception:      # noqa: BLE001 - freshness must never break the screen
+        log.warning("Could not read the schedule for week %s (non-fatal).", week)
+        return {}, set()
 
 
 def _serialize_ir(plan) -> dict:
@@ -198,7 +235,10 @@ def start_sit(
     try:
         ir_plan = automode.ir_plan_for(roster + on_ir, current_slots, league)
         lineup_batch, stash_batch = automode.lineup_and_ir_moves(
-            roster + on_ir, engine.shape, current_slots, ir_plan
+            roster + on_ir, engine.shape, current_slots, ir_plan,
+            # Same pins the write uses, so the preview cannot promise a move
+            # that ESPN has already locked.
+            locked=automode.locked_player_ids(session, league, week, roster + on_ir),
         )
         pending_moves = [
             {"espn_player_id": m.espn_player_id, "name": m.name,
@@ -229,6 +269,13 @@ def start_sit(
     else:
         projection_basis = "mixed"
 
+    # Who each man plays, when, and whether that has already kicked off. Built
+    # once and threaded through every serialised player on this screen.
+    games, locked_ids = _schedule_context(session, league, week, roster + on_ir)
+
+    def show(player):
+        return _serialize_player(player, games=games, locked_ids=locked_ids)
+
     return {
         "week": week,
         "projection_basis": projection_basis,
@@ -239,9 +286,9 @@ def start_sit(
         "starters": [
             {
                 "slot": decision.slot,
-                "player": _serialize_player(decision.player) if decision.player else None,
+                "player": show(decision.player) if decision.player else None,
                 "next_best": (
-                    _serialize_player(decision.next_best) if decision.next_best else None
+                    show(decision.next_best) if decision.next_best else None
                 ),
                 "margin": decision.margin,
                 "close_call": decision.close_call,
@@ -250,7 +297,7 @@ def start_sit(
             }
             for decision in result.starters
         ],
-        "bench": [_serialize_player(p) for p in result.bench],
+        "bench": [show(p) for p in result.bench],
         "warnings": result.warnings,
         "close_calls": [
             {
@@ -276,11 +323,11 @@ def start_sit(
             "slots": int(getattr(league, "ir_slots", 0) or 0),
             "used": len(on_ir),
             "open": max(int(getattr(league, "ir_slots", 0) or 0) - len(on_ir), 0),
-            "players": [_serialize_player(p) for p in on_ir],
+            "players": [show(p) for p in on_ir],
             # Healed, so ESPN will not let him stay -- and blocks every other
             # roster move until he is off IR.
             "must_return": [
-                _serialize_player(p) for p in on_ir
+                show(p) for p in on_ir
                 if not automode.ir_eligible(p.injury_status)
             ],
         },
@@ -1328,7 +1375,10 @@ def lineup_apply(
         roster, current, league,
         ir_return=automode.resolve_ir_return(runtime_config.user_config(session, user)),
     )
-    moves, stash = automode.lineup_and_ir_moves(roster, engine.shape, current, ir)
+    moves, stash = automode.lineup_and_ir_moves(
+        roster, engine.shape, current, ir,
+        locked=automode.locked_player_ids(session, league, scoring_period_id, roster),
+    )
 
     def send(batch):
         return lineup_write.set_lineup(

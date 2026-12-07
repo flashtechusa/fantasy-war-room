@@ -24,6 +24,7 @@ from ..models import (
     PlayerProjection,
     PlayerActuals,
     PlayerWeeklyProjection,
+    ProTeamGame,
     ProjectionSource,
     ScoringRule,
     utcnow,
@@ -172,7 +173,12 @@ def refresh_player_pool(
         league = get_active_league(session, settings)
         if league is None:
             return False
-        import_players(session, league, build_provider(settings), settings, week=week)
+        provider = build_provider(settings)
+        import_players(session, league, provider, settings, week=week)
+        # The schedule rides along: one request for the season, and without it
+        # the cycle cannot tell which players have already kicked off.
+        if not has_schedule(session, league.season, int(week or 1)):
+            import_pro_schedule(session, league, provider, settings)
         session.commit()
         clear_cache()
         return True
@@ -294,6 +300,9 @@ def import_league(
 
     if include_players:
         import_players(session, league, provider, settings)
+        # One request for the whole season: opponents and kickoff times, which
+        # is what tells the app who has already locked.
+        import_pro_schedule(session, league, provider, settings)
 
     session.commit()
     log.info(
@@ -393,6 +402,83 @@ def _upsert_teams(
             if team.draft_slot == settings.my_draft_slot:
                 team.is_mine = True
                 break
+
+
+def import_pro_schedule(session: Session, league: League, provider=None, settings=None) -> int:
+    """The NFL season: who plays whom, when, and whether the game locks lineups.
+
+    One request for the whole year, so this is cheap enough to re-run whenever
+    anything looks missing. Times are stored in UTC; ESPN sends milliseconds.
+
+    Fails soft and returns 0. A missing schedule costs the app its lock
+    awareness and its opponent labels, which is a worse app -- not a broken
+    one -- and it must never take an import or a cycle down with it.
+    """
+    settings = settings or get_settings()
+    provider = provider or build_provider(settings)
+    fetch = getattr(provider, "pro_team_schedule", None)
+    if fetch is None:      # the demo provider has no schedule to give
+        return 0
+
+    try:
+        records = fetch()
+    except Exception:      # noqa: BLE001 - see the docstring
+        log.warning("Could not read the NFL schedule from ESPN; lock times unavailable.")
+        return 0
+
+    existing = {
+        (row.season, row.week, row.pro_team_id): row
+        for row in session.scalars(
+            select(ProTeamGame).where(ProTeamGame.season == league.season)
+        ).all()
+    }
+    now = utcnow()
+    written = 0
+    for record in records:
+        key = (int(record["season"]), int(record["week"]), int(record["pro_team_id"]))
+        row = existing.get(key)
+        if row is None:
+            row = ProTeamGame(season=key[0], week=key[1], pro_team_id=key[2])
+            session.add(row)
+            existing[key] = row
+        kickoff_ms = record.get("kickoff_ms")
+        row.pro_team = record.get("pro_team") or ""
+        row.opponent_pro_team_id = int(record.get("opponent_pro_team_id") or 0)
+        row.opponent = record.get("opponent") or ""
+        row.at_home = bool(record.get("at_home", True))
+        row.kickoff_at = (
+            datetime.fromtimestamp(int(kickoff_ms) / 1000, tz=timezone.utc)
+            if kickoff_ms else None
+        )
+        row.valid_for_locking = bool(record.get("valid_for_locking", True))
+        row.start_time_tbd = bool(record.get("start_time_tbd", False))
+        row.espn_game_id = int(record.get("espn_game_id") or 0)
+        row.updated_at = now
+        written += 1
+
+    session.commit()
+    log.info("Imported %s pro-team game rows for %s.", written, league.season)
+    return written
+
+
+def games_for_week(session: Session, season: int, week: int) -> dict[int, ProTeamGame]:
+    """This week's game for every NFL team, keyed by ESPN's proTeamId."""
+    rows = session.scalars(
+        select(ProTeamGame).where(
+            ProTeamGame.season == int(season), ProTeamGame.week == int(week)
+        )
+    ).all()
+    return {row.pro_team_id: row for row in rows}
+
+
+def has_schedule(session: Session, season: int, week: int) -> bool:
+    """Whether we hold this week's schedule at all."""
+    row = session.scalars(
+        select(ProTeamGame.id).where(
+            ProTeamGame.season == int(season), ProTeamGame.week == int(week)
+        ).limit(1)
+    ).first()
+    return row is not None
 
 
 def _refresh_injury_tags(session: Session, league: League, teams: list[dict]) -> None:
